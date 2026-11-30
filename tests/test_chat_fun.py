@@ -121,6 +121,38 @@ def test_blank_and_media_text_ignored(clock):
     assert _echo_text(engine.observe("g1", "破防了", "m3")) == "破防了"
 
 
+def test_official_face_segment_not_repeated(clock):
+    """官方 <face...> 表情段视为不可复读：normalize 返回空、observe 返回 None，且不进窗口。"""
+    face = '<faceType=6,faceId="0",ext="eyJ0ZXh0OJloIn0=">'
+    assert chat_fun.normalize_text(face) == ""
+    engine = _engine(clock)
+    # 同款 face 被多个不同群友连发也不应触发复读。
+    for sender in ("m1", "m2", "m3", "m4", "m5"):
+        assert engine.observe("g1", face, sender) is None
+    assert "g1" not in engine._windows
+
+
+def test_face_segment_in_mixed_text_not_repeated(clock):
+    """正文夹带 <face...> 段同样整条放弃，不与纯文本混算复读。"""
+    mixed = '哈哈 <faceType=6,faceId="0"> 笑死'
+    assert chat_fun.normalize_text(mixed) == ""
+    engine = _engine(clock)
+    for sender in ("m1", "m2", "m3"):
+        assert engine.observe("g1", mixed, sender) is None
+    assert "g1" not in engine._windows
+
+
+def test_face_regex_preserves_mentions_and_plain_words(clock):
+    """精确识别：@提及段与普通含 face 字样的文本不受影响，仍可正常复读。"""
+    assert chat_fun.normalize_text("<@1234567890abcdef>") != ""
+    assert chat_fun.normalize_text("我更喜欢facebook这个应用") != ""
+    assert chat_fun.normalize_text("faceless") != ""
+    engine = _engine(clock)
+    engine.observe("g1", "破防了", "m1")
+    engine.observe("g1", "破防了", "m2")
+    assert _echo_text(engine.observe("g1", "破防了", "m3")) == "破防了"
+
+
 def test_whitespace_normalized(clock):
     """首尾与换行差异视为同一句；中间多一个空格则是另一句。"""
     engine = _engine(clock)

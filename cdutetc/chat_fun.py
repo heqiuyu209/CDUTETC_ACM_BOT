@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import random
+import re
 import time
 from collections import deque
 from collections.abc import Callable
@@ -34,6 +35,11 @@ INTERRUPT_CATEGORY = "interrupt"
 # 冷却表超过该规模时做一次惰性清理，防止长期运行后无界增长。
 _COOLDOWN_PRUNE_SIZE = 2000
 
+# 官方富媒体表情段，如 <faceType=6,faceId="0",ext="...">。按标签名精确识别：
+# <face 之后必须紧跟 Type/Id 或空白、/、=、> 等边界，避免误伤 <@openid> 提及段
+# 以及 facebook 之类普通文本；不使用宽泛的 <[^>]*> 删除。
+_FACE_SEGMENT_RE = re.compile(r"<face(?=Type|[ /=>])[^>]*>")
+
 
 @dataclass(frozen=True)
 class EchoAction:
@@ -45,11 +51,14 @@ class EchoAction:
 
 
 def normalize_text(text) -> str:
-    """折叠空白得到比较用的文本；富媒体段（CQ 码）与非字符串一律视为不可复读。"""
+    """折叠空白得到比较用的文本；富媒体段（CQ 码、官方 face 段）与非字符串一律视为不可复读。"""
     if not isinstance(text, str):
         return ""
     if "[CQ:" in text:
         # 图片/语音/表情等 CQ 段无法复述成纯文本，直接放弃。
+        return ""
+    if _FACE_SEGMENT_RE.search(text):
+        # 官方 <face...> 富媒体表情段同样无法复述成纯文本，放弃复读。
         return ""
     return " ".join(text.split())
 
