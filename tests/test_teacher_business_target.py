@@ -224,27 +224,29 @@ def _save_contest(**changes):
 
 
 @pytest.mark.parametrize("location", ["", "93501"])
-def test_new_competition_commits_only_this_group_scope_and_location(env, location):
+def test_new_competition_is_public_and_location_scoped_to_group(env, location):
     contest = _save_contest(location=location)
     assert contest["name"] == "本群校赛"
     assert contest["official_time"] == TIME
     assert contest["location"] == location
-    assert db.get_competition_target_groups(contest["id"]) == {"g1"}
-    assert not db.list_group_competitions("g2")
+    # 老师通知入库不再写死本群范围：显式范围表为空，公开回退到全部白名单群
+    with closing(db._connect()) as conn:
+        assert conn.execute("SELECT 1 FROM competition_notify_groups WHERE competition_id=?",
+                            (contest["id"],)).fetchall() == []
+    assert db.get_competition_target_groups(contest["id"]) == {"g1", "g2"}
+    assert db.list_group_competitions("g2")
     with closing(db._connect()) as conn:
         pending = conn.execute("SELECT DISTINCT group_id FROM reminder_deliveries WHERE status='pending'").fetchall()
-    assert pending == [("g1",)]
+    assert set(pending) == {("g1",), ("g2",)}
 
 
-@pytest.mark.parametrize("reject", ["competition", "version", "scope", "reminder", "overlay", "scope_audit", "location_audit"])
+@pytest.mark.parametrize("reject", ["competition", "version", "reminder", "overlay", "location_audit"])
 def test_new_competition_rolls_back_every_write_when_one_step_fails(env, reject):
     trigger = {
         "competition": "BEFORE INSERT ON competitions",
         "version": "BEFORE INSERT ON competition_versions",
-        "scope": "BEFORE INSERT ON competition_notify_groups",
         "reminder": "BEFORE INSERT ON reminder_deliveries",
         "overlay": "BEFORE INSERT ON group_competition_locations",
-        "scope_audit": "BEFORE INSERT ON audit_log WHEN NEW.action='set_notify_groups'",
         "location_audit": "BEFORE INSERT ON audit_log WHEN NEW.action='location_followup'",
     }[reject]
     with closing(db._connect()) as conn, conn:
@@ -260,11 +262,9 @@ def test_new_competition_with_invalid_location_is_not_partially_saved(env):
     assert _business_snapshot() == before
 
 
-@pytest.mark.parametrize("reject", ["scope", "location", "fresh"])
+@pytest.mark.parametrize("reject", ["location", "fresh"])
 def test_new_competition_false_result_rolls_back_previous_writes(env, monkeypatch, reject):
-    if reject == "scope":
-        monkeypatch.setattr(db, "set_competition_notify_groups", lambda *args, **kwargs: 0)
-    elif reject == "location":
+    if reject == "location":
         monkeypatch.setattr(business_followup, "set_competition_location", lambda *args, **kwargs: False)
     else:
         monkeypatch.setattr(business_followup, "_record", lambda *args: None)

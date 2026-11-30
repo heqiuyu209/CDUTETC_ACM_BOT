@@ -653,7 +653,7 @@ def _save_course(group_id: str, intent: str, slots: dict, now: datetime,
 
 
 def _save_contest(group_id: str, slots: dict, now: datetime, operator: str) -> dict | None:
-    """写入比赛并绑定本群提醒范围；开赛前 15 分钟节点由既有同步逻辑生成。"""
+    """写入比赛；范围留空即公开；开赛前 15 分钟节点由既有同步逻辑生成。"""
     moment = _slot_date(slots, now)
     start = _parse_clock(slots.get("start_time"))
     if moment is None or not start:
@@ -676,7 +676,7 @@ def _save_contest(group_id: str, slots: dict, now: datetime, operator: str) -> d
                 operator=operator,
                 conn=conn,
             )
-            if not cid or db.set_competition_notify_groups(cid, {group_id}, operator, conn=conn) != 1:
+            if not cid:
                 conn.rollback()
                 return None
             if slots.get("location") and not business_followup.set_competition_location(

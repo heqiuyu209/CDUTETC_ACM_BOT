@@ -753,11 +753,6 @@ async def _nowcoder_http_get_text(url: str) -> str:
         url, {"Referer": NOWCODER_REFERER})
 
 
-def _contest_notify_groups() -> list[str]:
-    configured = sorted(config.AUTO_CONTEST_NOTIFY_GROUPS)
-    return configured or sorted(config.ALLOWED_GROUPS)
-
-
 async def run_contest_fetch(now: datetime | None = None, *, fetchers=None) -> list[dict]:
     """抓取 → 去重 → 与库内比对 → 建档，返回逐条处理结果。"""
     current = _as_tz(now)
@@ -791,7 +786,7 @@ async def run_contest_fetch(now: datetime | None = None, *, fetchers=None) -> li
         try:
             cid, created = db.create_crawled_competition(
                 info, status=status, operator="auto-fetch",
-                notify_groups=_contest_notify_groups() if status == "confirmed" else None,
+                notify_groups=None,  # 范围留空即公开，新群入白名单后自动可见
             )
         except Exception as error:
             out.append({**entry, "kind": "error", "error": str(error)})

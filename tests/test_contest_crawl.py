@@ -6,6 +6,7 @@
 
 import asyncio
 import json
+from contextlib import closing
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -192,3 +193,29 @@ def test_run_contest_fetch_creates_competition_with_injected_fetcher(env, monkey
     second = run(crawler.run_contest_fetch(NOW, fetchers=fetchers))
     assert {item["kind"] for item in second} == {"exists"}
     assert len(db.list_competitions()) == 2
+
+
+def test_confirmed_crawl_uses_public_scope_without_explicit_groups(env, monkeypatch):
+    """爬取 confirmed 入库不写显式通知群范围，新加白名单群也能自动收到。"""
+    monkeypatch.setattr(config, "AUTO_CONTEST_CRAWL_ENABLED", True, raising=False)
+    monkeypatch.setattr(config, "AUTO_CONTEST_AUTO_CONFIRM", True, raising=False)
+    monkeypatch.setattr(config, "AUTO_CONTEST_NOTIFY_GROUPS", frozenset({"999999"}), raising=False)
+    start_epoch = int(datetime(2026, 11, 20, 22, 35, tzinfo=TZ).timestamp())
+
+    async def cf_fetch(url):
+        return _cf_payload(_cf_contest(7, "Codeforces Round 1003", start_epoch))
+
+    result = run(crawler.run_contest_fetch(NOW, fetchers={"codeforces_fetch": cf_fetch}))
+    created = [item for item in result if item["kind"] == "created"]
+    assert len(created) == 1
+    cid = created[0]["competition_id"]
+
+    # 即便配置了 AUTO_CONTEST_NOTIFY_GROUPS，爬取入库也不写显式范围（competition_notify_groups 为空）
+    with closing(db._connect()) as conn:
+        assert conn.execute(
+            "SELECT 1 FROM competition_notify_groups WHERE competition_id=?", (cid,)
+        ).fetchall() == []
+    # 空范围回退为全部白名单群；新增白名单群后自动纳入范围，无需重建比赛
+    assert db.get_competition_target_groups(cid) == {GID}
+    monkeypatch.setattr(config, "ALLOWED_GROUPS", {GID, "new-group"})
+    assert db.get_competition_target_groups(cid) == {GID, "new-group"}
