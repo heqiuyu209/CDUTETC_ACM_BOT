@@ -8,8 +8,11 @@
 - 权限只声明四档：all / group_admin_scope / global_teacher / super_admin，
   与 `roles.resolve_admin_scope`、`utils.can_manage_group`、`utils.is_super_admin`
   三层语义一一对应。
-- 危险操作确认流程（cdutetc/command_confirmation.py）本轮不接入：这里只声明
-  `risk_level` 供后续使用，`authorize()` 不做任何二次确认。
+- 危险操作确认流程已接入：`risk_level == RISK_DESTRUCTIVE` 的命令（以及
+  `confirmation_flow.COMMAND_KINDS` 显式登记的命令）由 `cdutetc.commands`
+  在调用 handler 之前先交给 `cdutetc.confirmation_flow` 生成操作预览并签发
+  一次性令牌，用户回 `/确认 <令牌>` 后才真正执行。`authorize()` 仍只负责
+  身份权限判定，二次确认由路由层编排，避免注册表反向依赖 handlers。
 """
 
 from __future__ import annotations
@@ -143,8 +146,9 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     ),
     CommandSpec(
         name="来源变更批准", category="比赛",
-        permission=PERM_SUPER, risk_level=RISK_WRITE,
-        usage="/来源变更批准 <更新id>", summary="采纳来源更新，写回正式比赛数据",
+        permission=PERM_SUPER, risk_level=RISK_DESTRUCTIVE,
+        usage="/来源变更批准 <更新id>",
+        summary="采纳来源更新，写回正式比赛数据（执行前先返回改动预览，需 /确认 令牌）",
         aliases=("待审批准",),
         handler="contest_cmd:cmd_pending_apply",
         deny_group="仅超管可批准来源待审更新", deny_private="仅超管可批准来源待审更新",
@@ -156,6 +160,23 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         aliases=("待审拒绝",),
         handler="contest_cmd:cmd_pending_reject",
         deny_group="仅超管可拒绝来源待审更新", deny_private="仅超管可拒绝来源待审更新",
+    ),
+    CommandSpec(
+        name="草稿比赛", category="比赛",
+        permission=PERM_SUPER, risk_level=RISK_READ,
+        usage="/草稿比赛", summary="查看自动抓取后停在草稿状态、尚未转正的公开赛程比赛",
+        aliases=("草稿列表",),
+        handler="contest_cmd:cmd_draft_list",
+        deny_group="仅超管可查看草稿比赛", deny_private="仅超管可查看草稿比赛",
+    ),
+    CommandSpec(
+        name="草稿转正", category="比赛",
+        permission=PERM_SUPER, risk_level=RISK_WRITE,
+        usage="/草稿转正 <比赛编号> [备注]",
+        summary="把抓取到的草稿比赛转为正式确认状态，转入公开赛程与提醒排期",
+        aliases=("草稿批准", "转正草稿"),
+        handler="contest_cmd:cmd_draft_confirm",
+        deny_group="仅超管可转正草稿比赛", deny_private="仅超管可转正草稿比赛",
     ),
     CommandSpec(
         name="认领此群", category="比赛",
@@ -542,8 +563,9 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     ),
     CommandSpec(
         name="删群", category="群与老师管理（超管）",
-        permission=PERM_SUPER, risk_level=RISK_WRITE,
-        usage="/删群 <群号或群名>", summary="取消该群授权",
+        permission=PERM_SUPER, risk_level=RISK_DESTRUCTIVE,
+        usage="/删群 <群号或群名>",
+        summary="取消该群授权（执行前先返回影响预览，需 /确认 令牌）",
         handler="admin_cmd:cmd_group_remove",
         deny_group="仅超管可移除群", deny_private="仅超管可移除群",
     ),
@@ -609,6 +631,18 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
                     ("/帮助 全部", "展开全部可用命令")),
         show_in_help=False,
         handler="admin_cmd:build_help",
+    ),
+    # ------------------------------------------------- 危险操作二次确认
+    # 不是业务命令：危险操作预览里给出 /确认 <令牌>，这里登记只是为了让路由层
+    # 认识它（权限给 all，真正的守卫是令牌本身：绑定发送者/会话/命令/参数）。
+    CommandSpec(
+        name="确认", category="",
+        permission=PERM_ALL, risk_level=RISK_READ,
+        usage="/确认 <确认令牌>",
+        summary="对危险操作预览做二次确认（令牌一次性、120 秒内有效、仅本人本会话可用）",
+        alt_usages=(("/确认 1A2B3C", "执行刚才预览过的危险操作"),),
+        show_in_help=False,
+        handler="",
     ),
 )
 

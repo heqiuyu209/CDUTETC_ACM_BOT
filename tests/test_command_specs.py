@@ -6,6 +6,7 @@
 - /帮助 全部由注册表派生，旧名不进主列表但可作为检索入口。
 """
 
+import asyncio
 import re
 
 import pytest
@@ -71,14 +72,112 @@ def test_every_spec_declares_valid_permission_risk_and_help_metadata():
             assert spec.permission == specs.PERM_SUPER, spec.name
 
 
-def test_destructive_commands_stay_out_of_confirmation_flow():
-    """本轮不接入危险操作确认流程：command_confirmation 仍为独立雏形，注册表不引用它。"""
-    import cdutetc.command_confirmation as confirmation  # noqa: F401  模块必须仍在
+DESTRUCTIVE_COMMANDS = ("来源变更批准", "删群", "清理确认")
 
-    source = open(specs.__file__, encoding="utf-8").read()
-    assert "import command_confirmation" not in source
-    assert "from cdutetc.command_confirmation" not in source
-    assert "from cdutetc import command_confirmation" not in source
+
+def test_destructive_commands_are_declared_destructive():
+    """破坏性命令必须显式标 destructive，否则路由层不会给它们加二次确认。"""
+    for name in DESTRUCTIVE_COMMANDS:
+        assert specs.BY_NAME[name].risk_level == specs.RISK_DESTRUCTIVE, name
+
+
+def test_confirmation_flow_is_wired_into_router_and_specs():
+    """危险操作确认已接入：注册表声明接入方式，路由层负责拦截与重放。"""
+    from cdutetc import command_confirmation, confirmation_flow
+
+    assert isinstance(command_confirmation, object)
+    assert set(DESTRUCTIVE_COMMANDS) <= set(confirmation_flow.COMMAND_KINDS)
+    for spec in specs.COMMAND_SPECS:
+        if spec.risk_level == specs.RISK_DESTRUCTIVE or spec.name in confirmation_flow.COMMAND_KINDS:
+            assert confirmation_flow.needs_confirm(spec) is True, spec.name
+    assert confirmation_flow.needs_confirm(specs.BY_NAME["帮助"]) is False
+
+    router = open(commands.__file__, encoding="utf-8").read()
+    assert "_confirm_flow.needs_confirm" in router
+    assert "_resolve_confirm" in router
+    assert confirmation_flow.CONFIRM_COMMAND in router
+
+
+def test_confirm_entry_is_hidden_but_routable():
+    """`/确认` 是内部确认入口：必须可路由，但不进帮助主列表。"""
+    from cdutetc import confirmation_flow
+
+    spec = specs.BY_NAME[confirmation_flow.CONFIRM_COMMAND]
+    assert spec.show_in_help is False
+    assert specs.canonical("确认") == confirmation_flow.CONFIRM_COMMAND
+
+
+def test_draft_commands_are_registered_and_help_visible():
+    """公开赛程抓取落 draft 后的转正入口：列表只读、转正写操作，均仅超管。"""
+    listing = specs.BY_NAME["草稿比赛"]
+    approve = specs.BY_NAME["草稿转正"]
+    assert (listing.permission, listing.risk_level) == (specs.PERM_SUPER, specs.RISK_READ)
+    assert (approve.permission, approve.risk_level) == (specs.PERM_SUPER, specs.RISK_WRITE)
+    assert listing.handler == "contest_cmd:cmd_draft_list"
+    assert approve.handler == "contest_cmd:cmd_draft_confirm"
+    assert listing.show_in_help and approve.show_in_help
+    assert listing.category == approve.category == "比赛"
+    for legacy, main in (("草稿列表", "草稿比赛"), ("草稿批准", "草稿转正"),
+                         ("转正草稿", "草稿转正")):
+        assert legacy in specs.BY_NAME[main].aliases
+        assert specs.canonical(legacy) == main
+
+
+def test_dangerous_command_preview_then_confirm_executes(monkeypatch):
+    """危险命令先回显操作信息并签发令牌，`/确认` 之后才真正执行。"""
+    from cdutetc import command_confirmation
+
+    from cdutetc import database
+
+    command_confirmation.reset()
+    calls = []
+    # /删群 的预览要求目标群在动态白名单里，这里造一条白名单记录
+    monkeypatch.setattr(database, "list_runtime_groups", lambda: [
+        {"group_id": "123", "note": "测试群", "added_by": "admin", "added_at": "2026-12-01"}])
+
+    def fake_build_handler(spec, **kwargs):
+        return lambda gid, uid, value: calls.append(spec.name) or []
+
+    monkeypatch.setattr(specs, "authorize", lambda *a, **k: None)
+    monkeypatch.setattr(commands, "_build_handler", fake_build_handler)
+
+    first = asyncio.run(commands.handle_command("/删群 123", "g1", "u1"))
+    text = "\n".join(item.get("text", "") for item in first)
+    assert "【危险操作预览】" in text
+    assert "确认执行：/确认 " in text
+    assert calls == [], "确认前不得执行任何业务动作"
+
+    token = re.search(r"确认执行：/确认 ([0-9A-F]+)", text).group(1)
+    asyncio.run(commands.handle_command(f"/确认 {token}", "g1", "u1"))
+    assert calls == ["删群"], "确认后必须原样重放被拦下的命令"
+
+    # 令牌一次性：同一令牌不能再次执行
+    again = asyncio.run(commands.handle_command(f"/确认 {token}", "g1", "u1"))
+    again_text = "\n".join(item.get("text", "") for item in again)
+    assert "确认令牌" in again_text
+    assert calls == ["删群"]
+
+
+def test_confirm_token_cannot_be_used_by_another_sender(monkeypatch):
+    """令牌绑定发送者：换个人拿同一个令牌必须被拒。"""
+    from cdutetc import command_confirmation
+
+    from cdutetc import database
+
+    command_confirmation.reset()
+    monkeypatch.setattr(database, "list_runtime_groups", lambda: [
+        {"group_id": "123", "note": "测试群", "added_by": "admin", "added_at": "2026-12-01"}])
+    monkeypatch.setattr(specs, "authorize", lambda *a, **k: None)
+    monkeypatch.setattr(commands, "_build_handler",
+                        lambda spec, **k: (lambda gid, uid, value: []))
+
+    first = asyncio.run(commands.handle_command("/删群 123", "g1", "u1"))
+    text = "\n".join(item.get("text", "") for item in first)
+    token = re.search(r"确认执行：/确认 ([0-9A-F]+)", text).group(1)
+
+    stolen = asyncio.run(commands.handle_command(f"/确认 {token}", "g1", "u2"))
+    stolen_text = "\n".join(item.get("text", "") for item in stolen)
+    assert "不是发给你的" in stolen_text
 
 
 @pytest.mark.parametrize("old_name,main_name", RENAMES)
@@ -110,6 +209,8 @@ def test_alias_and_main_name_route_to_the_same_spec(monkeypatch, command):
 
     monkeypatch.setattr(specs, "authorize", fake_authorize)
     monkeypatch.setattr(commands, "_build_handler", fake_build_handler)
+    # 本用例只关心「别名和主名落到同一个 spec」；破坏性命令的确认闸门由别的用例覆盖
+    monkeypatch.setattr(commands._confirm_flow, "needs_confirm", lambda spec: False)
 
     import asyncio
 

@@ -1,5 +1,6 @@
 """群归档在老师自然语言、重复发布及通知群展示中的真实数据库回归。"""
 
+import re
 import sqlite3
 from contextlib import closing
 from datetime import datetime
@@ -154,7 +155,15 @@ async def test_duplicate_approval_receipt_preserves_source_archive(env, monkeypa
     bot = main.ACMBot(official_client)
     send_private = AsyncMock(return_value=True)
     monkeypatch.setattr(bot, "_send_private_result", send_private)
+    # 第一步只回显危险操作预览：申请仍是 pending，也没有任何群消息。
     assert await bot._handle_publish_decision("admin", f"同意 {pid}")
+    preview = send_private.await_args.args[1]
+    assert "【危险操作预览】发布审批：同意" in preview
+    assert db.get_pending_publication(pid)["status"] == "pending"
+    official_client.api.post_group_message.assert_not_awaited()
+
+    token = re.search(r"/确认\s+([0-9A-Za-z]+)", preview).group(1)
+    assert await bot._handle_publish_decision("admin", f"/确认 {token}")
     text = send_private.await_args.args[1]
     assert "来源群已归档" in text and f"/恢复比赛 {cid}" in text
     assert db.get_competition_target_groups(cid) == {"g2"}

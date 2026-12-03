@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import re
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -398,17 +399,26 @@ async def test_official_pending_commands_only_send_source_group_confirmations(co
         await client.on_group_at_message_create(official_message(message_type="group", msg_id=msg_id, content=f"<@30001> {text}", group_id="g1", user_id="admin", bot_id=30001))
     await route("/待审列表", "list-id")
     await route(f"/待审批准 {uid}", "apply-id")
+    # 来源变更批准已按危险操作处理：命令只返回预览，需再发 /确认 <令牌> 才真正写库
+    preview = api.api.post_group_message.await_args_list[-1].kwargs["content"]
+    assert database.get_competition(competition)["summary"] == "原摘要"
+    token = re.search(r"/确认\s+([0-9A-Za-z]+)", preview)
+    assert token, preview
+    await route(f"/确认 {token.group(1)}", "apply-confirm-id")
     assert database.get_competition(competition)["summary"] == "私有填充值-private-value"
     uid = database.add_pending_update(competition, {"summary": "不得应用-private-rejected"})
     before = database.get_competition(competition)
     await route(f"/待审拒绝 {uid} 含姓名学号-private-reason", "reject-id")
     assert database.get_competition(competition) == before
     assert database.get_pending_update(competition) is None
-    assert api.api.post_group_message.await_count == 3
     calls = [call.kwargs for call in api.api.post_group_message.await_args_list]
+    assert len(calls) == 4
     assert all(call["group_openid"] == "g1" and call["msg_seq"] == 1 for call in calls)
-    assert all("private-" not in call["content"] for call in calls)
-    assert "summary" in calls[0]["content"] and "已批准" in calls[1]["content"] and "已拒绝" in calls[2]["content"]
+    # 预览必须回显将覆盖的字段（执行者据此判断），且只发来源群；其余回执不得带出私有内容
+    assert "危险操作预览" in calls[1]["content"] and "private-value" in calls[1]["content"]
+    for index in (0, 2, 3):
+        assert "private-" not in calls[index]["content"]
+    assert "summary" in calls[0]["content"] and "已批准" in calls[2]["content"] and "已拒绝" in calls[3]["content"]
     api.api.post_c2c_message.assert_not_awaited()
     assert "private-reason" in database.list_audit()[0]["after_json"]
 

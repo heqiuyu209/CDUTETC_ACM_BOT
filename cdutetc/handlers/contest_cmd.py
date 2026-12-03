@@ -103,6 +103,55 @@ async def cmd_amend(group_id: str, sender: str, args: str) -> list[dict]:
     return msgs
 
 
+def cmd_draft_list(group_id: str, sender: str, args: str) -> list[dict]:
+    """列出自动抓取后停在草稿状态的公开赛程比赛，提示转正入口。"""
+    if not is_super_admin(sender):
+        return [{"group_id": group_id, "text": "仅超管可查看草稿比赛"}]
+    drafts = db.list_competitions(status="draft")
+    if not drafts:
+        return [{"group_id": group_id,
+                 "text": "当前没有草稿状态的比赛；自动抓取到的新赛程若未开启自动确认，"
+                         "会先落在草稿这里，等超管 /草稿转正 处理。"}]
+    lines = [f"草稿比赛：共 {len(drafts)} 条（最多显示 20 条；编号用于 {_specs.usage_of('草稿转正')}）"]
+    for comp in drafts[:20]:
+        when = comp.get("official_time") or comp.get("official_reg_deadline") or "时间待定"
+        lines.append(f"#{comp['id']}｜{comp['name']}"
+                     f"｜届次：{comp.get('edition') or '—'}"
+                     f"｜官方时间：{when}"
+                     f"｜抓取于：{comp.get('created_at') or '未知'}")
+    if len(drafts) > 20:
+        lines.append(f"另有 {len(drafts) - 20} 条未展开。")
+    lines.append(f"转正：{_specs.usage_of('草稿转正')}")
+    return [{"group_id": group_id, "text": "\n".join(lines)}]
+
+
+def cmd_draft_confirm(group_id: str, sender: str, args: str) -> list[dict]:
+    """把抓取到的草稿比赛转正为 confirmed，触发提醒排期。"""
+    if not is_super_admin(sender):
+        return [{"group_id": group_id, "text": "仅超管可转正草稿比赛",
+                 "error_code": AppErrorCode.PERMISSION.value}]
+    parts = args.strip().split(None, 1)
+    try:
+        cid = int(parts[0])
+    except (ValueError, IndexError):
+        return [{"group_id": group_id,
+                 "text": _specs.usage_error("草稿转正", f"编号来自 {_specs.usage_of('草稿比赛')}")}]
+    comp = db.get_competition(cid)
+    if comp is None:
+        return [{"group_id": group_id, "text": f"比赛 #{cid} 不存在"}]
+    if (comp.get("status") or "") != "draft":
+        return [{"group_id": group_id,
+                 "text": f"比赛 #{cid}「{comp['name']}」当前状态不是草稿，无需转正"}]
+    note = parts[1].strip() if len(parts) > 1 else "超管 /草稿转正"
+    if not db.set_competition_status(cid, "confirmed", operator=sender, note=note):
+        return [{"group_id": group_id, "text": f"比赛 #{cid} 转正失败：状态已变化，请重新查看草稿列表"}]
+    targets = db.get_competition_target_groups(cid)
+    scope = f"已推送群 {len(targets)} 个" if targets else "尚未绑定推送群，可在群内 /认领此群 后再排提醒"
+    return [{"group_id": group_id,
+             "text": f"比赛 #{cid}「{comp['name']}」已转正，状态 confirmed；"
+                     f"开赛提醒已按新状态排期；{scope}"}]
+
+
 def cmd_pending_list(group_id: str, sender: str, args: str) -> list[dict]:
     """只在发起群展示公共比赛及字段名，不发送提取原文、操作者或个人数据。"""
     if not is_super_admin(sender):

@@ -117,6 +117,23 @@ def render(action: ConfirmAction) -> str:
     ))
 
 
+def peek(token: str, *, sender: str = "", scope: str = "",
+         now: datetime | None = None) -> ConfirmAction | None:
+    """只读查看令牌对应的操作，不消费令牌。
+
+    供多入口（命令路由 / 发布审批）判断某个 `/确认` 该由谁处理；
+    sender / scope 传空串表示不校验该维度。
+    """
+    action = _ACTIONS.get((token or "").strip().upper())
+    if action is None or action.expired(now):
+        return None
+    if sender and action.sender != sender:
+        return None
+    if scope and action.scope != scope:
+        return None
+    return action
+
+
 def attempt(token: str, *, sender: str, scope: str, kinds: tuple[str, ...] | None = None,
             args: str | None = None, now: datetime | None = None
             ) -> tuple[str, ConfirmAction | None]:

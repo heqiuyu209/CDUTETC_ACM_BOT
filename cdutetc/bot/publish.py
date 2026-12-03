@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import logging
 
+from cdutetc import command_confirmation as _confirmation
+from cdutetc import confirmation_flow as _confirm_flow
 from cdutetc import main as _main
 from cdutetc import publish_format as _fmt
 from cdutetc.bot import replies as _replies
 
 logger = logging.getLogger(__name__)
+
+# 发布审批 `/确认` 分支里「已回复拒绝」的哨兵值
+_DENIED = object()
 
 
 class PublishMixin:
@@ -20,27 +25,18 @@ class PublishMixin:
         可接受：`同意` / `同意 3` / `通过 3` / `拒绝 3` / `拒绝 3 原因`。
         不带编号时，若只有一条待确认申请则直接作用于它，否则列出清单。
         """
-        match = _fmt._PUBLISH_DECISION_RE.match((content or "").strip())
-        if not match:
-            return False
-        approve = match.group("action") in ("同意", "通过", "批准", "approve", "ok", "y")
-        pid_text = match.group("pid")
-        note = (match.group("note") or "").strip()
-        pending = _main.db.list_pending_publications()
-        if not pending:
-            await self._send_private_result(uid, "当前没有待确认的发布申请。")
+        text = (content or "").strip()
+        # `/确认 <令牌>`：只接管发布审批类令牌；其余令牌交回命令路由统一处理
+        confirmed = await self._take_publish_confirm(uid, text)
+        if confirmed is _DENIED:
             return True
-        if pid_text:
-            pid = int(pid_text)
-        elif len(pending) == 1:
-            pid = pending[0]["id"]
-        else:
-            lines = ["有多条待确认申请，请在回复里带上编号："]
-            for item in pending:
-                lines.append(f"#{item['id']} {item['name'] or '未命名'}｜{item['official_time'] or '时间待定'}")
-            lines.append("例如：同意 3")
-            await self._send_private_result(uid, "\n".join(lines))
-            return True
+        if confirmed is None:
+            confirmed = await self._preview_publish_decision(uid, text)
+            if confirmed is _DENIED:
+                return True
+            if confirmed is None:
+                return False
+        pid, approve, note = confirmed
         try:
             if approve:
                 cid, created = _main.db.approve_pending_publication(pid, operator=uid)
@@ -77,6 +73,60 @@ class PublishMixin:
         except ValueError:
             await self._send_private_result(uid, _main.safe_error_hint(_main.AppErrorCode.VALIDATION))
         return True
+
+    async def _take_publish_confirm(self, uid: str, text: str):
+        """`/确认 <令牌>`：只消费发布审批类令牌。
+
+        返回 (pid, approve, note) 表示已确认可执行；返回 _DENIED 表示已回复拒绝；
+        返回 None 表示这条消息不归发布审批处理，交回原有私聊链路。
+        """
+        if not text.startswith("/确认"):
+            return None
+        tokens = text.split()
+        if len(tokens) < 2:
+            return None
+        scope = _confirm_flow.scope_for(str(uid), private=True)
+        action = _confirmation.peek(tokens[1], sender=str(uid), scope=scope)
+        if action is None or action.kind not in _confirm_flow.PUBLISH_KINDS:
+            return None
+        status, action = _confirmation.attempt(
+            tokens[1], sender=str(uid), scope=scope, kinds=_confirm_flow.PUBLISH_KINDS)
+        if action is None:
+            await self._send_private_result(uid, _confirmation.reject_text(status))
+            return _DENIED
+        payload = action.payload or {}
+        return (int(payload.get("pid") or 0), bool(payload.get("approve")),
+                str(payload.get("note") or ""))
+
+    async def _preview_publish_decision(self, uid: str, text: str):
+        """解析「同意/拒绝 <编号>」并回显申请内容，签发一次性确认令牌。"""
+        match = _fmt._PUBLISH_DECISION_RE.match(text)
+        if not match:
+            return None
+        approve = match.group("action") in ("同意", "通过", "批准", "approve", "ok", "y")
+        pid_text = match.group("pid")
+        note = (match.group("note") or "").strip()
+        pending = _main.db.list_pending_publications()
+        if not pending:
+            await self._send_private_result(uid, "当前没有待确认的发布申请。")
+            return _DENIED
+        if pid_text:
+            pid = int(pid_text)
+        elif len(pending) == 1:
+            pid = pending[0]["id"]
+        else:
+            lines = ["有多条待确认申请，请在回复里带上编号："]
+            for item in pending:
+                lines.append(f"#{item['id']} {item['name'] or '未命名'}｜{item['official_time'] or '时间待定'}")
+            lines.append("例如：同意 3")
+            await self._send_private_result(uid, "\n".join(lines))
+            return _DENIED
+        # 解析出目标后不直接执行：先回显这条申请的完整内容并签发一次性令牌，
+        # 超管回复 `/确认 <令牌>` 后才会真正入库或驳回。
+        await self._send_private_result(
+            uid, _confirm_flow.start_publish(
+                approve=approve, pid=pid, sender=str(uid), note=note))
+        return _DENIED
 
     async def _handle_publish(self, message: _main.QQBotMessage, text: str,
                               group_id: str, member_id: str):

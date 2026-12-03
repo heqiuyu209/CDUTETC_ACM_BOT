@@ -34,7 +34,12 @@ async def test_private_archive_confirmation_and_restore_preserve_shared_record(e
                                             private=True, active_group="other")
     assert f"比赛 #{cid}：正式旧比赛" in preview[0]["text"]
     token = re.search(r"/清理确认 (\S+)", preview[0]["text"]).group(1)
-    result = await commands.handle_command(f"/清理确认 {token}", "other", "admin", private=True)
+    # 清理确认自身也是一次破坏性操作：先回显清理计划，再用 /确认 令牌落地
+    gate = await commands.handle_command(f"/清理确认 {token}", "other", "admin", private=True)
+    assert "【危险操作预览】清理确认" in gate[0]["text"]
+    assert f"比赛 #{cid}：正式旧比赛" in gate[0]["text"]
+    confirm = re.search(r"/确认 (\S+)", gate[0]["text"]).group(1)
+    result = await commands.handle_command(f"/确认 {confirm}", "other", "admin", private=True)
     assert "比赛 1 项" in result[0]["text"]
     assert "备份已保存" in result[0]["text"]
     with closing(sqlite3.connect(env)) as conn:
@@ -56,7 +61,10 @@ async def test_test_question_mark_preview_cleanup_and_unmark(env):
     await commands.handle_command(f"/标记测试 问题 {qid}", "team", "admin")
     preview = await commands.handle_command("/清理预览 测试数据", "team", "admin")
     token = re.search(r"/清理确认 (\S+)", preview[0]["text"]).group(1)
-    result = await commands.handle_command(f"/清理确认 {token}", "team", "admin")
+    gate = await commands.handle_command(f"/清理确认 {token}", "team", "admin")
+    assert "【危险操作预览】清理确认" in gate[0]["text"]
+    confirm = re.search(r"/确认 (\S+)", gate[0]["text"]).group(1)
+    result = await commands.handle_command(f"/确认 {confirm}", "team", "admin")
     assert "问题 1 项" in result[0]["text"]
     with closing(sqlite3.connect(env)) as conn:
         assert conn.execute("SELECT id FROM unanswered_questions WHERE id=?", (qid,)).fetchone() is None

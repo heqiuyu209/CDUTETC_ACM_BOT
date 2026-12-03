@@ -1,6 +1,7 @@
 """真实 C2C 适配经私聊入口：称呼、聊天隔离及管理审批优先级。"""
 
 import asyncio
+import re
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -73,6 +74,16 @@ async def _send(app, text, user="member", message="private-inbound"):
         assert item["content"].strip()
     assert _private_reply_context.get() is None
     return params
+
+
+_CONFIRM_RE = re.compile(r"/确认\s+([0-9A-Za-z]+)")
+
+
+def _confirm_token(replies):
+    """从危险操作预览回执里取出一次性确认令牌（含正则断言，缺失即失败）。"""
+    match = _CONFIRM_RE.search(replies[0]["content"] or "")
+    assert match, replies[0]["content"]
+    return match.group(1)
 
 
 def _no_business_reads(app):
@@ -216,9 +227,17 @@ async def test_publication_rejection_is_not_reclassified_as_chat(app, action):
     pid = db.create_pending_publication({"name": "待审比赛", "official_time": "2026-11-21 19:00"},
                                        "g1", "", "", "teacher")
     assert pid == 1
-    replies = await _send(app, action, "admin")
+    # 第一步只回显危险操作预览：申请必须仍是 pending，也没有任何业务写入。
+    preview = await _send(app, action, "admin")
+    assert preview and "拒绝" in preview[0]["content"]
+    assert "【危险操作预览】" in preview[0]["content"]
+    assert db.get_pending_publication(pid)["status"] == "pending"
+    app.model.assert_not_awaited()
+
+    token = _confirm_token(preview)
+    done = await _send(app, f"/确认 {token}", "admin")
     assert db.get_pending_publication(pid)["status"] == "rejected"
-    assert replies and "拒绝" in replies[0]["content"]
+    assert done and "拒绝" in done[0]["content"]
     app.model.assert_not_awaited()
 
 
@@ -227,9 +246,17 @@ async def test_publication_approval_is_not_reclassified_as_chat(app, action):
     pid = db.create_pending_publication({"name": "待审比赛", "official_time": "2026-11-21 19:00"},
                                        "g1", "", "", "teacher")
     assert pid == 1
-    replies = await _send(app, action, "admin")
+    # 第一步只回显危险操作预览：申请仍是 pending，比赛也没有入库。
+    preview = await _send(app, action, "admin")
+    assert preview and "【危险操作预览】" in preview[0]["content"]
+    assert db.get_pending_publication(pid)["status"] == "pending"
+    assert db.list_competitions() == []
+    app.model.assert_not_awaited()
+
+    token = _confirm_token(preview)
+    done = await _send(app, f"/确认 {token}", "admin")
     assert db.get_pending_publication(pid)["status"] == "approved"
-    assert replies
+    assert done
     assert len(db.list_competitions()) == 1
     app.model.assert_not_awaited()
 

@@ -1,5 +1,6 @@
 """复现真实发布语句：时间解析、官方协议确认、批准与主动提醒全链路。"""
 
+import re
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -77,6 +78,24 @@ def app(monkeypatch, tmp_path):
                            classifier=classifier, private_calls=private_calls, group_texts=group_texts)
 
 
+_CONFIRM_RE = re.compile(r"/确认\s+([0-9A-Za-z]+)")
+
+
+async def approve_with_confirm(app, pid, *, expect_no_competition=True):
+    """走完整两步确认：先只拿预览（业务状态不变），再用 /确认 <令牌> 执行原审批。"""
+    await app.bot.on_private_message_create(
+        private_message(app.protocol, f"同意 {pid}", msg_id=f"preview-{pid}"))
+    preview = app.private_calls()[-1]["content"]
+    assert "【危险操作预览】" in preview and f"#{pid}" in preview
+    if expect_no_competition:
+        assert database.list_competitions(status="confirmed") == []
+    match = _CONFIRM_RE.search(preview)
+    assert match, preview
+    await app.bot.on_private_message_create(
+        private_message(app.protocol, f"/确认 {match.group(1)}", msg_id=f"confirm-{pid}"))
+    return match.group(1)
+
+
 @pytest.mark.parametrize("phrase", USER_PHRASES)
 async def test_user_phrases_create_real_pending_review_then_approval_and_reminder(app, phrase):
     await app.bot.on_group_at_message_create(group_message(app.protocol, phrase))
@@ -92,7 +111,7 @@ async def test_user_phrases_create_real_pending_review_then_approval_and_reminde
     assert f"同意 {item['id']}" in notices[0]["content"]
     assert "msg_id" not in notices[0]  # 群入站ID不能借给主动私聊。
     assert any("待超管确认" in text and "2026-11-07 10:15" in text for text in app.group_texts())
-    await app.bot.on_private_message_create(private_message(app.protocol, f"同意 {item['id']}"))
+    await approve_with_confirm(app, item["id"])
     comp = database.list_competitions(status="confirmed")
     assert len(comp) == 1 and comp[0]["official_time"] == "2026-11-07 10:15"
     plans = database.list_deliveries("g1")
@@ -117,7 +136,7 @@ async def test_late_approval_only_schedules_future_node(app):
     app.clock.current = NOW.replace(hour=9, minute=46)
     await app.bot.on_group_at_message_create(group_message(app.protocol, USER_PHRASES[2]))
     pid = database.list_pending_publications()[0]["id"]
-    await app.bot.on_private_message_create(private_message(app.protocol, f"同意 {pid}"))
+    await approve_with_confirm(app, pid)
     assert [row["scheduled_at"] for row in database.list_deliveries("g1")] == ["2026-11-07 10:00:00"]
 
 
@@ -143,7 +162,7 @@ async def test_forbidden_active_review_keeps_pending_and_private_query_can_appro
                for text in app.group_texts())
     await app.bot.on_private_message_create(private_message(app.protocol, "/待确认列表", msg_id="list-inbound"))
     assert "#1" in app.private_calls()[-1]["content"] and "2026-11-07 10:15" in app.private_calls()[-1]["content"]
-    await app.bot.on_private_message_create(private_message(app.protocol, "同意 1"))
+    await approve_with_confirm(app, 1)
     assert database.list_competitions(status="confirmed")[0]["official_time"] == "2026-11-07 10:15"
 
 

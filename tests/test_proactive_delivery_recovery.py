@@ -1,6 +1,7 @@
 """主动通知真实业务入口的回归；内存库、模拟时钟与发送边界，无外网。"""
 
 import asyncio
+import re
 from datetime import datetime, timedelta
 import sqlite3
 from types import SimpleNamespace
@@ -281,13 +282,22 @@ async def test_general_reminder_slow_group_does_not_delay_other_groups(store, mo
 async def test_slow_approval_private_receipt_does_not_prevent_group_announcement(store, monkeypatch):
     app, api = bot()
     pid = db.create_pending_publication({"name": "无时间公告"}, GROUPS[0], "", "", "teacher")
+    # 第一步：危险操作预览本身不发群消息，申请仍是 pending。
+    assert await app._handle_publish_decision("admin", f"同意 {pid}")
+    preview = api.post_c2c_message.await_args.kwargs["content"]
+    match = re.search(r"/确认\s+([0-9A-Za-z]+)", preview)
+    assert match, preview
+    assert db.get_pending_publication(pid)["status"] == "pending"
+    api.post_group_message.assert_not_awaited()
+
     monkeypatch.setattr(main, "_ACTIVE_SEND_TIMEOUT_SECONDS", 0.02)
 
     async def wait_forever(**kwargs):
         await asyncio.Event().wait()
 
+    # 第二步：真正执行审批时私聊回执永久挂起，也不能拖住群公告。
     api.post_c2c_message.side_effect = wait_forever
-    assert await app._handle_publish_decision("admin", f"同意 {pid}")
+    assert await app._handle_publish_decision("admin", f"/确认 {match.group(1)}")
     api.post_group_message.assert_awaited_once()
     assert api.post_group_message.await_args.kwargs["group_openid"] == GROUPS[0]
 

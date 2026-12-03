@@ -14,7 +14,9 @@ from cdutetc import config
 from cdutetc.errors import AppErrorCode
 from cdutetc.utils import is_super_admin, parse_command
 
+from cdutetc import command_confirmation as _confirmation
 from cdutetc import command_specs as _specs
+from cdutetc import confirmation_flow as _confirm_flow
 from cdutetc.handlers import _shared as _shared
 from cdutetc.handlers import admin_cmd as _admin_cmd
 from cdutetc.handlers import cleanup_cmd as _cleanup_cmd
@@ -75,9 +77,44 @@ async def handle_command(text: str, group_id: str, sender: str,
     return _admin_cmd._with_private_header(result, sender, private)
 
 
+def _scope_subject(group_id: str, sender: str, *, private: bool) -> str:
+    """确认令牌的作用域主体：群聊取群，私聊取发送者本人。
+
+    私聊里 group_id 的取值随入口变化（空串 / 目标群 / 发送者），若直接拿来算作用域，
+    预览签发与 `/确认` 校验就会落到不同作用域，导致合法令牌被判「不属于当前会话」。
+    """
+    return str(sender) if private else str(group_id)
+
+
+async def _resolve_confirm(args: str, group_id: str, sender: str,
+                           client=None, *, private: bool = False) -> list[dict]:
+    """校验 `/确认 <令牌>` 并重放被拦下的命令。
+
+    令牌一次性：校验通过即销毁，重放失败也不会留下可再次使用的令牌。
+    失败一律回固定文案，不泄露令牌是否存在、属于谁、什么命令。
+    """
+    tokens = (args or "").split()
+    if not tokens:
+        return [{"group_id": group_id,
+                 "text": "用法：/确认 <确认令牌>；令牌在危险操作预览里给出，"
+                         "有效期 120 秒且只能用一次。"}]
+    token = tokens[0]
+    status, action = _confirmation.attempt(
+        token, sender=sender,
+        scope=_confirm_flow.scope_for(_scope_subject(group_id, sender, private=private),
+                                      private=private),
+    )
+    if action is None:
+        return [{"group_id": group_id, "text": _confirmation.reject_text(status)}]
+    replay = f"/{action.command} {(action.args or '').strip()}".rstrip()
+    return await _handle_command_impl(replay, group_id, sender, client,
+                                      private=private, _confirmed=True)
+
+
 async def _handle_command_impl(text: str, group_id: str, sender: str,
                                client=None, *, private: bool = False,
-                               active_group: str | None = None) -> list[dict] | None:
+                               active_group: str | None = None,
+                               _confirmed: bool = False) -> list[dict] | None:
     """处理一条命令消息。
 
     - 非命令消息返回 None（由上层走 FAQ 匹配 / 模型问答 / 未答问题收集）。
@@ -93,11 +130,22 @@ async def _handle_command_impl(text: str, group_id: str, sender: str,
     if not text.startswith("/"):
         return None
     was_private = private
+    # 确认令牌的作用域永远取「用户实际发消息的会话」：私聊降维成单群视角后
+    # group_id 会变成目标群，若用降维后的值，私聊里的 /确认 就再也对不上令牌。
+    # 私聊的会话主体是发送者本人（私聊里 group_id 有时是空串、有时是降维后的群），
+    # 因此私下统一按 sender 取作用域，签发与校验才不会因分支不同而错位。
+    origin_group, origin_private = group_id, private
+    origin_scope = _confirm_flow.scope_for(
+        _scope_subject(origin_group, sender, private=origin_private), private=origin_private)
     cmd, args = parse_command(text)
     if cmd is None:
         return [{"group_id": group_id, "text": "请写上命令名，例如 /帮助。"}]
     # 命令名/别名统一归一到注册表主名（COMMAND_SPECS 是唯一数据源）
     cmd = _specs.canonical(cmd)
+    # /确认 <令牌>：校验一次性令牌后原样重放被拦下的危险命令。
+    # 令牌绑定发送者/会话/命令/参数，跨人跨群、过期、重复使用一律拒绝。
+    if cmd == _confirm_flow.CONFIRM_COMMAND:
+        return await _resolve_confirm(args, group_id, sender, client, private=was_private)
     spec = _specs.BY_NAME.get(cmd)
     # 只在私聊生效的会话指令、以及由上层（发布/通知测试）独立派发的入口，
     # 路由层不做业务处理，保持旧行为：当作「不认识的命令」。
@@ -106,6 +154,19 @@ async def _handle_command_impl(text: str, group_id: str, sender: str,
         spec = None
     # 清理必须明确选群，不能经过工作区默认群降维或信任调用方传来的 active_group。
     if cmd in _specs.CLEANUP_NAMES:
+        # 真正的删除动作（清理确认）先回显清理计划，用户确认后才执行。
+        # 参数形态属于命令语法问题，必须在预览之前就按校验错误驳回，
+        # 不能让「少写参数」变成一条看似可确认的危险操作预览。
+        if cmd in _confirm_flow.GATED_CLEANUP_COMMANDS and not _confirmed:
+            if len((args or "").split()) != 1:
+                return _shared._error_reply(
+                    group_id, AppErrorCode.VALIDATION,
+                    f"用法：/{cmd} <预览确认码>。",
+                )
+            return [{"group_id": group_id, "text": _confirm_flow.start(
+                command=cmd, args=args, sender=sender,
+                scope=origin_scope,
+                group_id=origin_group, private=origin_private)}]
         return await asyncio.to_thread(
             _cleanup_cmd.handle_cleanup_command, cmd, args, group_id, sender, private=was_private,
         )
@@ -137,6 +198,12 @@ async def _handle_command_impl(text: str, group_id: str, sender: str,
     denied = _specs.authorize(spec, sender, group_id, private=private)
     if denied is not None:
         return [{"group_id": group_id, "text": denied}]
+    # 破坏性命令（含来源变更批准、删群等显式登记项）先回显完整操作信息，确认后才执行
+    if not _confirmed and _confirm_flow.needs_confirm(spec):
+        return [{"group_id": group_id, "text": _confirm_flow.start(
+            command=cmd, args=args, sender=sender,
+            scope=origin_scope,
+            group_id=origin_group, private=origin_private)}]
     handler = _build_handler(spec, private=private, client=client)
     if handler is None:
         return [{"group_id": group_id, "text": "没有这个命令，发送 /帮助 查看用法。"}]

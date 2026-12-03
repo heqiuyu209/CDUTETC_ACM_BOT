@@ -252,6 +252,23 @@ def apply_cleanup(group_id, token, operator="", now=None):
     return result
 
 
+def describe_preview(group_id, token, operator="", now=None):
+    """只读查询预览码对应的清理计划，供二次确认前回显；不消费预览码、不写任何表。"""
+    gid, current = _group(group_id), _now(now)
+    with _LOCK:
+        plan = _PREVIEWS.get((token or "").strip())
+        if (not plan or plan["group"] != gid or plan["operator"] != operator
+                or current >= plan["expires"]):
+            return None
+        return {
+            "mode": plan["mode"],
+            "days": plan["days"],
+            "items": [{k: v for k, v in item.items() if k != "snapshot"} for item in plan["items"]],
+            "skipped": plan["skipped"],
+            "expires_in": max(0, int((plan["expires"] - current).total_seconds())),
+        }
+
+
 def mark_test(group_id, object_type, obj_id, operator="", now=None):
     gid = _group(group_id)
     _identity(object_type, obj_id)
