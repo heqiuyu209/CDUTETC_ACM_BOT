@@ -65,6 +65,11 @@ botpy.log
 .test-deps*/
 .test-tmp*/
 .pytest-tmp*/
+# 分批回归用的 pytest --basetemp 目录
+.pt*/
+.ptx*/
+.pytest-batch-*/
+.pytest-diag-*/
 .acl-recovery/
 
 # 系统文件
