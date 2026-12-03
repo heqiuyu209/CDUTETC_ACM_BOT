@@ -14,6 +14,7 @@ from cdutetc import config
 from cdutetc.errors import AppErrorCode
 from cdutetc.utils import is_super_admin, parse_command
 
+from cdutetc import command_specs as _specs
 from cdutetc.handlers import _shared as _shared
 from cdutetc.handlers import admin_cmd as _admin_cmd
 from cdutetc.handlers import cleanup_cmd as _cleanup_cmd
@@ -24,6 +25,42 @@ from cdutetc.handlers import training_cmd as _training
 
 
 logger = logging.getLogger(__name__)
+
+# 注册表 handler 定位串 -> 已导入模块；新增命令只改注册表，不动路由代码
+_HANDLER_MODULES = {
+    "contest_cmd": _contest,
+    "training_cmd": _training,
+    "faq_cmd": _faq_cmd,
+    "collection_cmd": _collection,
+    "admin_cmd": _admin_cmd,
+    "cleanup_cmd": _cleanup_cmd,
+}
+
+
+def _build_handler(spec, *, private: bool, client=None):
+    """按注册表登记项构造本次调用的可调用对象；无需本层派发时返回 None。"""
+    if spec is None:
+        return None
+    if spec.dispatch == _specs.DISPATCH_GROUP_ADMIN:
+        from cdutetc import group_admin as _group_admin
+
+        def _group_admin_dispatch(gid, uid, value, _cmd=spec.name):
+            return _group_admin.handle_command(_cmd, value, uid, gid, private=private)
+
+        return _group_admin_dispatch
+    if spec.dispatch != _specs.DISPATCH_COMMAND or not spec.handler:
+        return None
+    module_name, _, func_name = spec.handler.partition(":")
+    module = _HANDLER_MODULES.get(module_name)
+    func = getattr(module, func_name, None) if module is not None else None
+    if func is None:
+        logger.error("命令注册表指向的 handler 不存在：%s", spec.handler)
+        return None
+    if spec.wants_client:
+        return lambda gid, uid, value: func(gid, uid, value, client=client)
+    if spec.wants_private:
+        return lambda gid, uid, value: func(gid, uid, value, private=private)
+    return func
 
 
 async def handle_command(text: str, group_id: str, sender: str,
@@ -59,9 +96,16 @@ async def _handle_command_impl(text: str, group_id: str, sender: str,
     cmd, args = parse_command(text)
     if cmd is None:
         return [{"group_id": group_id, "text": "请写上命令名，例如 /帮助。"}]
-    cmd = _admin_cmd.canonical_command(cmd)
+    # 命令名/别名统一归一到注册表主名（COMMAND_SPECS 是唯一数据源）
+    cmd = _specs.canonical(cmd)
+    spec = _specs.BY_NAME.get(cmd)
+    # 只在私聊生效的会话指令、以及由上层（发布/通知测试）独立派发的入口，
+    # 路由层不做业务处理，保持旧行为：当作「不认识的命令」。
+    if spec is not None and (spec.dispatch == _specs.DISPATCH_EXTERNAL
+                             or (spec.private_only and not was_private)):
+        spec = None
     # 清理必须明确选群，不能经过工作区默认群降维或信任调用方传来的 active_group。
-    if cmd in _cleanup_cmd.CLEANUP_COMMANDS:
+    if cmd in _specs.CLEANUP_NAMES:
         return await asyncio.to_thread(
             _cleanup_cmd.handle_cleanup_command, cmd, args, group_id, sender, private=was_private,
         )
@@ -74,92 +118,26 @@ async def _handle_command_impl(text: str, group_id: str, sender: str,
             if bound:
                 active_group, args = bound, ""
     # 私聊绑定目标群（或默认工作区）时降维成「单群视角」：作用域按该群校验，展示范围也只到该群
-    if (private and is_super_admin(sender) and cmd not in _admin_cmd.PRIVATE_SESSION_COMMANDS
-            and cmd not in _admin_cmd.GROUP_ADMIN_COMMANDS and cmd != "修正"):
+    if (private and is_super_admin(sender) and cmd not in _specs.NO_DIM_NAMES
+            and cmd != "修正"):
         target = active_group
-        if not target and cmd in _admin_cmd.WORKSPACE_COMMANDS:
+        if not target and cmd in _specs.WORKSPACE_NAMES:
             # 省略群标识：直接落到超管工作区（重启后按库恢复，未选定回落正式群）
             from cdutetc import group_admin as _group_admin
             target = _group_admin.active_workspace(sender)
         if target and target in config.ALLOWED_GROUPS:
             group_id = target
             private = False
-    if cmd in ("help", "帮助"):
+    if cmd == "帮助":
         return [{"group_id": group_id,
                  "text": _admin_cmd.build_help(sender, args, private=was_private)}]
-    scoped_cmd = cmd if cmd in _shared._STATUS_COMMANDS else next(
-        (key for key in _shared._STATUS_COMMANDS if key.lower() == cmd.lower()), cmd)
-    if scoped_cmd in _shared._STATUS_COMMANDS and _admin_cmd.admin_scope(sender, group_id, private=private) is None:
-        return [{"group_id": group_id,
-                 "text": _shared.SCOPE_DENIED_PRIVATE if private else _shared.SCOPE_DENIED_GROUP}]
-    from cdutetc import group_admin
-    handlers = {
-        "群配置": lambda gid, uid, value: group_admin.handle_command(
-            "群配置", value, uid, gid, private=private),
-        "群提醒": lambda gid, uid, value: group_admin.handle_command(
-            "群提醒", value, uid, gid, private=private),
-        "周赛设置": lambda gid, uid, value: group_admin.handle_command(
-            "周赛设置", value, uid, gid, private=private),
-        "群老师": lambda gid, uid, value: group_admin.handle_command(
-            "群老师", value, uid, gid, private=private),
-        "修正": _contest.cmd_amend,
-        "管理": lambda gid, uid, value: _admin_cmd.cmd_admin_panel(gid, uid, value),
-        "待审列表": _contest.cmd_pending_list,
-        "待审批准": _contest.cmd_pending_apply,
-        "待审拒绝": _contest.cmd_pending_reject,
-        "征集": _collection.cmd_collection_create,
-        "报名": _collection.cmd_collection_register,
-        "征集汇总": _collection.cmd_collection_summary,
-        "征集关闭": _collection.cmd_collection_close,
-        "校安排": _training.cmd_org_events,
-        "通知列表": _contest.cmd_notice_list,
-        "通知": _contest.cmd_notice_list,
-        "课程列表": _training.cmd_training_list,
-        "课程添加": _training.cmd_training_add,
-        "课程取消": _training.cmd_training_cancel,
-        "课程修改": _training.cmd_training_modify,
-        "群开关": _admin_cmd.cmd_group_switch,
-        "偷图": lambda gid, uid, value: _admin_cmd.cmd_meme_collect(gid, uid, value, private=private),
-        "删图": lambda gid, uid, value: _admin_cmd.cmd_meme_delete(gid, uid, value, private=private),
-        "提醒添加": _training.cmd_reminder_add,
-        "提醒列表": _training.cmd_reminder_list,
-        "提醒修改": _training.cmd_reminder_modify,
-        "提醒删除": _training.cmd_reminder_delete,
-        "FAQ列表": _faq_cmd.cmd_faq_list,
-        "FAQ添加": _faq_cmd.cmd_faq_add,
-        "FAQ删除": _faq_cmd.cmd_faq_delete,
-        "FAQ待确认": _faq_cmd.cmd_faq_pending_list,
-        "FAQ确认": _faq_cmd.cmd_faq_confirm,
-        "FAQ驳回": _faq_cmd.cmd_faq_reject,
-        "待确认列表": _contest.cmd_pub_pending_list,
-        "加群": lambda gid, uid, value: _admin_cmd.cmd_group_add(gid, uid, value, client=client),
-        "删群": _admin_cmd.cmd_group_remove,
-        "群列表": _admin_cmd.cmd_group_list,
-        "命名群": _admin_cmd.cmd_label_group,
-        "命名人": _admin_cmd.cmd_label_user,
-        "命名列表": _admin_cmd.cmd_label_list,
-        "认领此群": _contest.cmd_claim_group,
-        "加老师": _admin_cmd.cmd_teacher_add,
-        "删老师": _admin_cmd.cmd_teacher_remove,
-        "老师列表": _admin_cmd.cmd_teacher_list,
-        "通知群": _admin_cmd.cmd_notify_groups,
-        "提问": _faq_cmd.cmd_ask,
-        "问题列表": _faq_cmd.cmd_question_list,
-        "回答": _faq_cmd.cmd_answer_question,
-        "抓取状态": _contest.cmd_fetch_status,
-        "提醒状态": _training.cmd_reminder_status,
-        "比赛状态": lambda gid, uid, value: _contest.cmd_contest_status(gid, uid, value, private=private),
-        "群状态": lambda gid, uid, value: _contest.cmd_contest_status(gid, uid, value, private=private),
-        "晨报预览": lambda gid, uid, value: _training.cmd_digest_preview(gid, uid, value, private=private),
-        "抓取一次": _contest.cmd_trigger_fetch,
-    }
-    handler = handlers.get(cmd)
-    if handler is None:
-        lower = cmd.lower()
-        for key, h in handlers.items():
-            if key.lower() == lower:
-                handler = h
-                break
+    # 权限闸门：四档 permission 全部由注册表声明，拒绝文案同样来自登记项
+    if spec is None:
+        return [{"group_id": group_id, "text": "没有这个命令，发送 /帮助 查看用法。"}]
+    denied = _specs.authorize(spec, sender, group_id, private=private)
+    if denied is not None:
+        return [{"group_id": group_id, "text": denied}]
+    handler = _build_handler(spec, private=private, client=client)
     if handler is None:
         return [{"group_id": group_id, "text": "没有这个命令，发送 /帮助 查看用法。"}]
     try:

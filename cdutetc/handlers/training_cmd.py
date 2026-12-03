@@ -2,8 +2,9 @@
 
 import logging
 from datetime import datetime, timedelta
+from cdutetc import command_specs as _specs
 from cdutetc import database as db
-from cdutetc.utils import can_manage_group, is_super_admin
+from cdutetc.utils import is_super_admin
 
 from cdutetc.handlers import _shared as _shared
 from cdutetc.handlers import admin_cmd as _admin_cmd
@@ -53,8 +54,8 @@ def cmd_training_list(group_id: str, sender: str, args: str) -> list[dict]:
 
 def cmd_training_add(group_id: str, sender: str, args: str) -> list[dict]:
     """新增课程：兼容位置参数，也支持 `时间=/地点=/电脑=` 命名参数。"""
-    if not can_manage_group(sender):
-        return [{"group_id": group_id, "text": "仅老师/超管可添加课程"}]
+    if _admin_cmd.admin_scope(sender, group_id) is None:
+        return [{"group_id": group_id, "text": "仅本群老师/超管可添加课程"}]
     fields, rest = _shared._split_course_fields(args)
     parts = rest.split(None, 3)
     title = fields.get("标题") or ""
@@ -114,8 +115,8 @@ def cmd_training_modify(group_id: str, sender: str, args: str) -> list[dict]:
     两种写法等价：`/课程修改 1 时间=周四 19:00-21:00`（键值对）与
     `/课程修改 1 周四 19:00-21:00 加练`（位置参数）；同时出现时键值对优先。
     """
-    if not can_manage_group(sender):
-        return [{"group_id": group_id, "text": "仅老师/超管可修改课程"}]
+    if _admin_cmd.admin_scope(sender, group_id) is None:
+        return [{"group_id": group_id, "text": "仅本群老师/超管可修改课程"}]
     fields, rest = _shared._split_course_fields(args)
     if not rest.strip():
         return [{"group_id": group_id, "text": _shared._TRAINING_MODIFY_USAGE}]
@@ -216,27 +217,38 @@ def cmd_training_modify(group_id: str, sender: str, args: str) -> list[dict]:
     return [{"group_id": group_id, "text": text}]
 
 
+_CANCEL_COURSE_USAGE = "用法：/课程取消 <序号|#id|课程名>（序号见 /课程列表）"
+
+
 def cmd_training_cancel(group_id: str, sender: str, args: str) -> list[dict]:
-    if not can_manage_group(sender):
-        return [{"group_id": group_id, "text": "仅老师/超管可取消课程"}]
-    try:
-        tid = int(args.strip().split()[0])
-    except (ValueError, IndexError):
-        return [{"group_id": group_id, "text": "用法：/课程取消 <id>"}]
-    ok = db.cancel_training_session(group_id, tid, sender)
-    if not ok:
-        return [{"group_id": group_id, "text": f"课程 #{tid} 不存在或不属于本群"}]
-    return [{"group_id": group_id, "text": f"已取消课程 #{tid}"}]
+    """取消课程：目标写法与 /课程修改 对齐，支持列表序号 / #id / 课程名三种。"""
+    if _admin_cmd.admin_scope(sender, group_id) is None:
+        return [{"group_id": group_id, "text": "仅本群老师/超管可取消课程"}]
+    rest = args.strip()
+    if not rest:
+        return [{"group_id": group_id, "text": _CANCEL_COURSE_USAGE}]
+    course, ambiguous, consumed = _shared._resolve_course_target_with_span(group_id, rest)
+    if course is None:
+        target = " ".join(rest.split()[:max(consumed, 1)])
+        return [{"group_id": group_id, "text": ambiguous or f"课程 {target} 不存在或不属于本群"}]
+    tail = " ".join(rest.split()[consumed:])
+    if tail:
+        return [{"group_id": group_id,
+                 "text": f"/课程取消 只接受一个课程目标，多余的「{tail}」未处理。\n{_CANCEL_COURSE_USAGE}"}]
+    title = (course.get("title") or "").strip() or f"#{course['id']}"
+    if not db.cancel_training_session(group_id, course["id"], sender):
+        return [{"group_id": group_id, "text": f"课程 {title} 取消失败或不属于本群"}]
+    return [{"group_id": group_id, "text": f"已取消课程「{title}」"}]
 
 
 def cmd_reminder_status(group_id: str, sender: str, args: str) -> list[dict]:
-    if not can_manage_group(sender):
-        return [{"group_id": group_id, "text": "仅老师/超管可查看提醒状态"}]
+    if _admin_cmd.admin_scope(sender, group_id) is None:
+        return [{"group_id": group_id, "text": "仅本群老师/超管可查看提醒状态"}]
     from cdutetc import reminder_view
     try:
         page = int(args.strip() or "1")
     except ValueError:
-        return [{"group_id": group_id, "text": "用法：/提醒状态 [页码]"}]
+        return [{"group_id": group_id, "text": _specs.usage_error("提醒排期")}]
     return [{"group_id": group_id, "text": reminder_view.render(group_id, page=page)}]
 
 

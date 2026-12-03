@@ -65,7 +65,7 @@ def test_add_course_supports_named_fields(env):
 def test_add_course_denied_for_normal_member(env):
     """普通成员添加课程被拒绝，且不落库。"""
     text = _text(commands.cmd_training_add(GID, OUTSIDER, "训练 周四 19-21点 B201"))
-    assert "仅老师/超管可添加课程" in text
+    assert "仅本群老师/超管可添加课程" in text
     assert db.list_training_sessions(GID) == []
 
 
@@ -207,7 +207,7 @@ def test_modify_unknown_course_reports_not_found(env):
 def test_modify_denied_for_normal_member(env):
     commands.cmd_training_add(GID, TEACHER, "训练 周四 19-21点 B201")
     text = _text(commands.cmd_training_modify(GID, OUTSIDER, "1 地点=B303"))
-    assert "仅老师/超管可修改课程" in text
+    assert "仅本群老师/超管可修改课程" in text
     assert db.get_group_course(GID, 1)["location"] == "B201"
 
 
@@ -234,3 +234,47 @@ def test_group_admin_describe_reflects_remind_switch(env):
     assert "课程提醒：已开启" in group_admin.describe(GID)
     db.set_group_course_remind(GID, False, TEACHER)
     assert "课程提醒：已关闭" in group_admin.describe(GID)
+
+
+@pytest.mark.parametrize("target", ["1", "#1", "算法特训"])
+def test_cancel_course_accepts_index_id_and_title(env, target):
+    """取消课程与 /课程列表、/课程修改 同口径：序号、#id、课程名都能定位目标。"""
+    commands.cmd_training_add(GID, TEACHER, "标题=算法特训 时间=每周四 19:30-21:30 地点=实训楼B302")
+    text = _text(commands.cmd_training_cancel(GID, TEACHER, target))
+    assert "已取消课程「算法特训」" in text
+    assert db.list_training_sessions(GID) == []
+
+
+def test_cancel_course_uses_list_sequence_not_database_id(env):
+    """多门课时按 /课程列表 展示的 1-based 序号取消，用户不必先去查数据库 id。"""
+    commands.cmd_training_add(GID, TEACHER, "标题=甲课 时间=每周四 19:30-21:30")
+    commands.cmd_training_add(GID, TEACHER, "标题=乙课 时间=每周五 19:30-21:30")
+    commands.cmd_training_add(GID, TEACHER, "标题=丙课 时间=每周六 19:30-21:30")
+    listed = [session["title"] for session in db.list_training_sessions(GID)]
+    text = _text(commands.cmd_training_cancel(GID, TEACHER, "2"))
+    assert f"已取消课程「{listed[1]}」" in text
+    assert [session["title"] for session in db.list_training_sessions(GID)] == [listed[0], listed[2]]
+
+
+def test_cancel_course_reports_unknown_target(env):
+    """序号/id/课程名都对不上时报找不到，而不是静默成功。"""
+    commands.cmd_training_add(GID, TEACHER, "标题=算法特训 时间=每周四 19:30-21:30")
+    assert "不存在或不属于本群" in _text(commands.cmd_training_cancel(GID, TEACHER, "99"))
+    assert "不存在或不属于本群" in _text(commands.cmd_training_cancel(GID, TEACHER, "找不到的课"))
+    assert len(db.list_training_sessions(GID)) == 1
+
+
+def test_cancel_course_requires_target(env):
+    """缺参数时给出序号/#id/课程名三种写法的用法提示。"""
+    text = _text(commands.cmd_training_cancel(GID, TEACHER, "   "))
+    assert "用法：/课程取消" in text
+    assert "#id" in text
+
+
+def test_cancel_course_cannot_touch_other_group(env, monkeypatch):
+    """取消课程仍受本群约束：别的群的课程 id 在本群取消不了。"""
+    monkeypatch.setattr(config, "ALLOWED_GROUPS", {GID, "222222"}, raising=False)
+    commands.cmd_training_add("222222", TEACHER, "标题=别群课程 时间=每周四 19:30-21:30")
+    other = db.list_training_sessions("222222")[0]["id"]
+    assert "不存在或不属于本群" in _text(commands.cmd_training_cancel(GID, TEACHER, f"#{other}"))
+    assert len(db.list_training_sessions("222222")) == 1

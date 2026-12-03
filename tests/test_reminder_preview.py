@@ -80,7 +80,7 @@ def test_preview_pages_do_not_drop_plans(store):
 
 
 def test_member_cannot_read_reminder_management_view(store):
-    assert "仅老师/超管" in commands.cmd_reminder_status("team", "member", "")[0]["text"]
+    assert "老师/超管" in commands.cmd_reminder_status("team", "member", "")[0]["text"]
     assert "用法" in commands.cmd_reminder_status("team", "teacher", "乱填")[0]["text"]
 
 

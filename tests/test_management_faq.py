@@ -78,7 +78,7 @@ async def test_ordinary_member_management_is_denied_without_mutation(db, command
     faq = database.add_faq("g1", "keep question", "keep answer")
     database.add_unanswered_question("g1", "怎么报名？", "student")
     replies = await commands.handle_command(command, "g1", "student")
-    assert "仅老师/超管" in replies[0]["text"]
+    assert "老师/超管" in replies[0]["text"]
     assert database.list_training_sessions("g1")[0]["id"] == course
     assert database.list_faq("g1")[0]["id"] == faq
     assert len(database.list_unanswered("g1")) == 1
@@ -192,3 +192,57 @@ def test_independent_faq_writers_resolve_a_question_once(db):
     answered = database.list_unanswered("g1", "answered")
     assert len(answered) == 1 and answered[0]["id"] == qid
     assert answered[0]["faq_id"] in ids
+
+
+def _bind_owners(monkeypatch):
+    """构造跨群老师场景：teacher 只负责 g1、teacher2 只负责 g2，两人都在全局白名单内。"""
+    monkeypatch.setattr(config, "TEACHER_WHITELIST", {"teacher", "teacher2"})
+    database.set_group_teachers("g1", ["teacher"])
+    database.set_group_teachers("g2", ["teacher2"])
+
+
+CROSS_GROUP_WRITE_COMMANDS = [
+    "/课程添加 算法课 周三 19:00-21:00 机房",
+    "/课程修改 1 地点=B303",
+    "/课程取消 1",
+    "/FAQ添加 怎么报名？ = 联系老师",
+    "/FAQ删除 1",
+    "/征集 队服补订 2026-12-10 12:00",
+    "/征集关闭 1",
+    "/抓取状态",
+    "/抓取一次",
+    "/提醒状态",
+]
+
+
+@pytest.mark.parametrize("command", CROSS_GROUP_WRITE_COMMANDS)
+async def test_write_commands_are_scoped_to_group_owner_teacher(db, monkeypatch, command):
+    """写操作命令按「本群负责老师或超管」判权：A 群老师不得跨群操作 B 群的课程/FAQ/征集/抓取。"""
+    _bind_owners(monkeypatch)
+    course = database.create_training_session("g1", {"title": "keep course"})
+    faq = database.add_faq("g1", "keep question", "keep answer")
+    collection = database.create_collection("g1", "keep collection")
+    reply = await commands.handle_command(command, "g1", "teacher2")
+    assert "本群老师/超管" in reply[0]["text"]
+    assert database.list_training_sessions("g1")[0]["id"] == course
+    assert database.list_faq("g1")[0]["id"] == faq
+    assert database.get_collection(collection)["status"] == "open"
+
+
+async def test_super_admin_keeps_write_access_in_any_group(db, monkeypatch):
+    """超管不受负责老师名单限制：仍是每个授权群的管理者。"""
+    _bind_owners(monkeypatch)
+    reply = await commands.handle_command("/课程添加 算法课 周三 19:00-21:00 机房", "g1", "admin")
+    assert "已添加课程" in reply[0]["text"]
+    assert len(database.list_training_sessions("g1")) == 1
+
+
+async def test_owner_teacher_keeps_write_access_in_own_group(db, monkeypatch):
+    """本群负责老师在自己的群内功能不受影响，且只作用于本群。"""
+    _bind_owners(monkeypatch)
+    reply = await commands.handle_command("/FAQ添加 怎么报名？ = 联系老师", "g1", "teacher")
+    assert "已添加 FAQ" in reply[0]["text"]
+    assert database.list_faq("g2") == []
+    reply = await commands.handle_command("/征集 队服补订 2026-12-10 12:00", "g2", "teacher2")
+    assert "已发起征集" in reply[0]["text"]
+    assert database.list_faq("g1") != []

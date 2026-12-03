@@ -6,14 +6,15 @@ from cdutetc import config, content_filter, llm, database as db, faq as faq_sear
 from cdutetc.utils import can_manage_group
 
 from cdutetc.handlers import _shared as _shared
+from cdutetc.handlers import admin_cmd as _admin_cmd
 
 logger = logging.getLogger(__name__)
 
 
 def cmd_faq_list(group_id: str, sender: str, args: str) -> list[dict]:
     # FAQ 列表含内部维护口径，仅老师/超管可见，避免普通成员看到管理端内容。
-    if not can_manage_group(sender):
-        return [{"group_id": group_id, "text": "仅老师/超管可查看 FAQ 列表"}]
+    if _admin_cmd.admin_scope(sender, group_id) is None:
+        return [{"group_id": group_id, "text": "仅本群老师/超管可查看 FAQ 列表"}]
     keyword = args.strip() or None
     faqs = db.list_faq(group_id, keyword)
     if not faqs:
@@ -26,8 +27,8 @@ def cmd_faq_list(group_id: str, sender: str, args: str) -> list[dict]:
 
 
 def cmd_faq_add(group_id: str, sender: str, args: str) -> list[dict]:
-    if not can_manage_group(sender):
-        return [{"group_id": group_id, "text": "仅老师/超管可添加 FAQ"}]
+    if _admin_cmd.admin_scope(sender, group_id) is None:
+        return [{"group_id": group_id, "text": "仅本群老师/超管可添加 FAQ"}]
     if "=" not in args:
         return [{"group_id": group_id, "text": "用法：/FAQ添加 <问题> = <答案>"}]
     q, a = args.split("=", 1)
@@ -39,8 +40,8 @@ def cmd_faq_add(group_id: str, sender: str, args: str) -> list[dict]:
 
 
 def cmd_faq_delete(group_id: str, sender: str, args: str) -> list[dict]:
-    if not can_manage_group(sender):
-        return [{"group_id": group_id, "text": "仅老师/超管可删除 FAQ"}]
+    if _admin_cmd.admin_scope(sender, group_id) is None:
+        return [{"group_id": group_id, "text": "仅本群老师/超管可删除 FAQ"}]
     try:
         fid = int(args.strip().split()[0])
     except (ValueError, IndexError):

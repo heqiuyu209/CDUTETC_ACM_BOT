@@ -3,6 +3,7 @@
 import logging
 from datetime import datetime
 from cdutetc import config, crawler, roles, database as db
+from cdutetc import command_specs as _specs
 from cdutetc.errors import AppErrorCode
 from cdutetc.utils import can_manage_group, is_super_admin, is_valid_account_id
 
@@ -125,7 +126,7 @@ def cmd_pending_apply(group_id: str, sender: str, args: str) -> list[dict]:
     try:
         update_id = int(args.strip())
     except ValueError:
-        return [{"group_id": group_id, "text": "用法：/待审批准 <更新id>（来自 /待审列表）"}]
+        return [{"group_id": group_id, "text": _specs.usage_error("来源变更批准", f"更新 id 来自 {_specs.usage_of('来源变更')}")}]
     try:
         ok = db.apply_pending_update(update_id, operator=sender)
     except ValueError:
@@ -142,7 +143,7 @@ def cmd_pending_reject(group_id: str, sender: str, args: str) -> list[dict]:
     try:
         update_id = int(parts[0])
     except (ValueError, IndexError):
-        return [{"group_id": group_id, "text": "用法：/待审拒绝 <更新id> [原因]（来自 /待审列表）"}]
+        return [{"group_id": group_id, "text": _specs.usage_error("来源变更拒绝", f"更新 id 来自 {_specs.usage_of('来源变更')}")}]
     ok = db.reject_pending_update(update_id, operator=sender, note=parts[1] if len(parts) > 1 else "")
     text = f"待审更新 #{update_id} 已拒绝，正式资料保持原样" if ok else "待审更新不存在"
     return [{"group_id": group_id, "text": text}]
@@ -296,8 +297,8 @@ def cmd_claim_group(group_id: str, sender: str, args: str) -> list[dict]:
 
 
 def cmd_fetch_status(group_id: str, sender: str, args: str) -> list[dict]:
-    if not can_manage_group(sender):
-        return [{"group_id": group_id, "text": "仅老师/超管可查看抓取状态"}]
+    if _admin_cmd.admin_scope(sender, group_id) is None:
+        return [{"group_id": group_id, "text": "仅本群老师/超管可查看抓取状态"}]
     sources = db.list_sources()
     if not sources:
         return [{"group_id": group_id, "text": "暂无公共来源配置"}]
@@ -319,7 +320,7 @@ def cmd_contest_status(group_id: str, sender: str, args: str, *, private: bool =
                  "text": _shared.SCOPE_DENIED_PRIVATE if private else _shared.SCOPE_DENIED_GROUP}]
     if args.strip() not in ("", "全部"):
         return [{"group_id": group_id,
-                 "text": "用法：/比赛状态（群内看本群；私聊超管可用 /比赛状态 全部）"}]
+                 "text": _specs.usage_error("推送诊断", "群内看本群；私聊超管可加 全部")}]
     from cdutetc import roles
     groups = sorted(config.ALLOWED_GROUPS) if scope == roles.SCOPE_GLOBAL else [group_id]
     return [{"group_id": group_id, "text": reminder_preflight.render_diagnosis(groups)}]
@@ -332,8 +333,8 @@ async def cmd_trigger_fetch(group_id: str, sender: str, args: str) -> list[dict]
     - 带「比赛」/「contest」：抓 CF / 牛客赛程，汇总新建 / 已存在 / 失败条数。
     异步执行：在现有事件循环中调度，避免嵌套 asyncio.run。
     """
-    if not can_manage_group(sender):
-        return [{"group_id": group_id, "text": "仅老师/超管可触发抓取"}]
+    if _admin_cmd.admin_scope(sender, group_id) is None:
+        return [{"group_id": group_id, "text": "仅本群老师/超管可触发抓取"}]
     keyword = (args or "").strip().lower()
     if "比赛" in keyword or "contest" in keyword:
         if not config.AUTO_CONTEST_CRAWL_ENABLED:

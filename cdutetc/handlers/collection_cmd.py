@@ -3,17 +3,17 @@
 import logging
 import re
 from cdutetc import database as db
-from cdutetc.utils import can_manage_group
 
 from cdutetc.handlers import _shared as _shared
+from cdutetc.handlers import admin_cmd as _admin_cmd
 
 logger = logging.getLogger(__name__)
 
 
 def cmd_collection_create(group_id: str, sender: str, args: str) -> list[dict]:
     """老师/超管发起征集。格式：/征集 <标题> [截止时间] [名额] [字段1,字段2] [用途=xxx]"""
-    if not can_manage_group(sender):
-        return [{"group_id": group_id, "text": "仅老师/超管可发起征集"}]
+    if _admin_cmd.admin_scope(sender, group_id) is None:
+        return [{"group_id": group_id, "text": "仅本群老师/超管可发起征集"}]
     parts = args.strip().split(None, 1)
     if not parts:
         return [{"group_id": group_id, "text": "用法：/征集 <标题> [截止时间] [名额] [字段1,字段2]\n例如：/征集 机房设备借用 2026-11-01 20:00 5 设备,时段"}]
@@ -103,8 +103,8 @@ def cmd_collection_summary(group_id: str, sender: str, args: str) -> list[dict]:
 
 def cmd_collection_close(group_id: str, sender: str, args: str) -> list[dict]:
     """老师/超管关闭征集，停止报名。"""
-    if not can_manage_group(sender):
-        return [{"group_id": group_id, "text": "仅老师/超管可关闭征集"}]
+    if _admin_cmd.admin_scope(sender, group_id) is None:
+        return [{"group_id": group_id, "text": "仅本群老师/超管可关闭征集"}]
     try:
         cid = int(args.strip().split()[0])
     except (ValueError, IndexError):

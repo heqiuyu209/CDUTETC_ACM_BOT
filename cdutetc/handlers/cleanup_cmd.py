@@ -5,16 +5,15 @@ from __future__ import annotations
 import logging
 import re
 
-from cdutetc import admin_session, config, roles
+from cdutetc import admin_session, command_specs as _specs, config, roles
 from cdutetc.errors import AppErrorCode
 from cdutetc.handlers._shared import _error_reply
 from cdutetc.utils import is_super_admin
 
 logger = logging.getLogger(__name__)
 
-CLEANUP_COMMANDS = frozenset({
-    "清理预览", "清理确认", "标记测试", "取消测试标记", "恢复比赛", "清理规则",
-})
+# 清理族命令名单由注册表派生（主名唯一数据源），这里保留常量供既有调用方判断。
+CLEANUP_COMMANDS = frozenset(_specs.CLEANUP_NAMES)
 
 _MODES = {"过期比赛": "expired_contests", "测试数据": "test_data"}
 _TYPE_LABELS = {

@@ -3,6 +3,7 @@
 import logging
 import re
 from datetime import datetime
+from cdutetc import command_specs as _specs
 from cdutetc import config, roles, database as db
 from cdutetc.clients.base import capabilities_of
 from cdutetc.errors import AppErrorCode
@@ -22,48 +23,61 @@ def _role_level(member_id: str | None) -> int:
 
 
 def build_help(member_id: str | None, topic: str = "", *, private: bool = False) -> str:
-    """默认给简短入口，指定主题时再显示对应身份的用法。
+    """帮助页全部由 COMMAND_SPECS 派生：默认页、分类页、单命令详情三态。
 
     - 普通队员只看到群成员/老师可用的命令，超管命令一律不下发；
-    - `private=True`（超管私聊）时额外在默认页顶部给出超管快捷命令区。
+    - `private=True`（超管私聊）时额外在默认页顶部给出超管快捷命令区；
+    - `/帮助 <分类>` 按分类渲染，`/帮助 <命令名或别名>` 渲染单条用法，
+      旧命令名不进主列表但可作为检索入口。
     """
     level = _role_level(member_id)
     topic = topic.strip()
-    topic = _shared._HELP_TOPIC_ALIASES.get(topic, topic)
+    topic = _specs.TOPIC_ALIASES.get(topic, topic)
     if not topic:
-        lines = [_shared._HELP_HEADER,
+        lines = [_specs.HELP_HEADER,
                  "查比赛、问事情：在群里 @我 + 你的问题",
-                 "看课程：/课程列表",
+                 "看安排：/近期安排｜/课程列表",
                  "报名：/报名 编号",
                  "详细用法：",
                  "/帮助 比赛｜/帮助 课程｜/帮助 报名｜/帮助 问答"]
-        if level >= _shared._HELP_LEVEL_TEACHER:
+        if level >= _specs.LEVEL_TEACHER:
             lines.extend(("提醒检查：/帮助 提醒", "群和老师管理：/帮助 管理"))
-        if level >= _shared._HELP_LEVEL_SUPER:
+        if level >= _specs.LEVEL_SUPER:
             if private:
-                lines.extend(_shared._HELP_SUPER_QUICK)
+                lines.extend(_specs.SUPER_QUICK)
             else:
                 lines.append("超管命令：私聊发 /帮助 查看快捷命令")
         return "\n".join(lines)
-    if topic != "全部" and topic not in _shared._HELP_TOPICS:
-        return "帮助主题：比赛、课程、报名、问答；老师/超管还可看 提醒、管理，超管可看 修正。\n例如：/帮助 比赛"
-    selected = _shared._HELP_TOPICS.get(topic)
-    lines = [f"【{topic}用法】"]
-    for title, rows in _shared._HELP_SECTIONS:
-        if selected is not None and title not in selected:
-            continue
-        visible = [(cmd, desc) for need, cmd, desc in rows if need <= level]
-        if not visible:
+
+    if topic != "全部":
+        selected = _specs.topic_categories(topic)
+        if selected is None:
+            spec = _specs.resolve(topic)
+            if spec is None:
+                return ("帮助主题：比赛、课程、报名、问答；老师/超管还可看 提醒、管理，超管可看 修正。\n"
+                        "也可以直接查单条命令：/帮助 近期安排；例如：/帮助 比赛")
+            if spec.level > level:
+                return f"该命令需要{_specs.PERMISSION_LABELS[spec.permission]}权限，发送 /帮助 查看你当前可用的命令。"
+            return "\n".join(_specs.detail_lines(spec))
+        categories = [(name, rows) for name, rows in _specs.help_categories(level) if name in selected]
+        lines = [f"【{topic}用法】"]
+    else:
+        categories = _specs.help_categories(level)
+        lines = ["【全部用法】"]
+
+    for title, rows in categories:
+        if not rows:
             continue
         if topic == "全部":
             lines.append(f"【{title}】")
-        for cmd, desc in visible:
-            lines.append(f"{cmd} → {desc}")
+        lines.extend(f"{usage} → {desc}" for usage, desc in rows)
     if len(lines) == 1:
         return "该主题没有你当前可用的命令，发送 /帮助 查看常用功能。"
-    lines.extend(example for need, example in _shared._HELP_EXAMPLES.get(topic, ()) if need <= level)
-    if level >= _shared._HELP_LEVEL_SUPER and topic in ("管理", "全部"):
-        lines.append(_shared._HELP_SUPER_FOOTER)
+    if topic in ("比赛", "全部"):
+        lines.extend(_specs.CONTRAST_LINES)
+    lines.extend(example for need, example in _specs.TOPIC_EXAMPLES.get(topic, ()) if need <= level)
+    if level >= _specs.LEVEL_SUPER and topic in ("管理", "全部"):
+        lines.append(_specs.SUPER_FOOTER)
     lines.append("返回：/帮助；完整命令：/帮助 全部")
     return "\n".join(lines)
 
@@ -237,45 +251,38 @@ def admin_scope(sender: str, group_id: str, *, private: bool = False) -> str | N
     return roles.resolve_admin_scope(sender, None if private else group_id)
 
 
+def _with_aliases(names: frozenset[str]) -> frozenset[str]:
+    """把主名集合扩展成「主名 ∪ 别名」，供既有调用方按集合成员判断。"""
+    extra = {alias for alias, name in _specs.ALIAS_TO_NAME.items() if name in names}
+    return frozenset(names | extra)
+
+
 # ---------------------------------------------------------------------
 # 超管私聊「目标工作群（Active Group）」会话指令
 # ---------------------------------------------------------------------
 # 这些指令只在私聊里生效，用于给超管私聊绑定一个目标群，之后私聊的
-# /课程* /FAQ* /比赛状态 /晨报预览 等指令都按该群的单群视角执行，
+# /课程* /FAQ* /推送诊断 /晨报预览 等指令都按该群的单群视角执行，
 # 回执全部走私聊，真实群完全无感知。
-PRIVATE_SESSION_COMMANDS = frozenset({"选群", "切群", "当前群", "重置群", "切换", "管理", "面板"})
+PRIVATE_SESSION_COMMANDS = _with_aliases(_specs.SESSION_NAMES)
 
 
 # 省略群标识时自动落到「超管当前工作区」的群级管理命令：
 # 这些命令不必再粘贴 32 位 group_openid，也不必先 /选群。
 # 由 group_admin.handle_command 自行解析目标群的命令：它们支持
 # 「32 位 openid / 序号 / 群名关键字」三种写法，省略时落到超管工作区。
-GROUP_ADMIN_COMMANDS = frozenset({"群配置", "群提醒", "周赛设置", "群老师", "绑老师"})
+GROUP_ADMIN_COMMANDS = _with_aliases(_specs.GROUP_ADMIN_NAMES)
 
 
-WORKSPACE_COMMANDS = frozenset({
-    "群配置", "群提醒", "周赛设置", "群老师", "绑老师", "群开关", "偷图", "删图",
-})
+WORKSPACE_COMMANDS = _with_aliases(_specs.WORKSPACE_NAMES)
 
 
-# 常用短别名，等价于原命令（旧写法保持可用）。
-COMMAND_ALIASES = {
-    "改": "修正",
-    "绑老师": "群老师",
-    "面板": "管理",
-    "待确认": "待确认列表",
-}
+# 常用短别名（/改、/绑老师、/面板、/待确认…）统一由注册表声明，这里只做只读导出。
+COMMAND_ALIASES = dict(_specs.ALIAS_TO_NAME)
 
 
 def canonical_command(cmd: str) -> str:
-    """把短别名（/改、/绑老师、/面板、/待确认）归一成正式命令名；未命中原样返回。"""
-    if cmd in COMMAND_ALIASES:
-        return COMMAND_ALIASES[cmd]
-    lower = cmd.lower()
-    for alias, target in COMMAND_ALIASES.items():
-        if alias.lower() == lower:
-            return target
-    return cmd
+    """把命令名或旧别名归一到主名（如 /待确认 → /发布待批）；未命中原样返回。"""
+    return _specs.canonical(cmd)
 
 
 def resolve_group_arg(arg: str) -> tuple[str | None, str]:

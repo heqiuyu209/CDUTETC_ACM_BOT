@@ -6,12 +6,14 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from cdutetc import config, reminder_view
+from cdutetc import command_specs as _specs, config, reminder_view
 from cdutetc import database as db
 from cdutetc.clients.base import active_protocol
 from cdutetc.utils import is_super_admin
 
-COMMANDS = frozenset({"群配置", "群提醒", "周赛设置", "群老师"})
+# 群管理族命令名单由命令注册表派生（主名唯一数据源）；
+# 旧写法 /群提醒 作为别名归一到主名 /提醒排期，仍可正常调用。
+COMMANDS = frozenset(_specs.GROUP_ADMIN_NAMES)
 TZ = ZoneInfo(config.TZ_NAME)
 
 
@@ -225,7 +227,7 @@ def describe(gid: str, *, this_week: bool = False, now: datetime | None = None, 
         for plan in plans[:6]:
             lines.append(f"· {plan['scheduled_at']:%m-%d %H:%M} {plan['name']}｜{plan['label']}｜{plan['state']}")
         if plans:
-            lines.append("完整提醒：/群提醒（默认当前工作区）")
+            lines.append("完整提醒：/提醒排期（默认当前工作区）")
     if not db.get_group_teachers(gid):
         lines.append("登记负责老师：/绑老师 老师标识（先用 /老师列表 查看已授权老师）")
     return "\n".join(lines)
@@ -332,12 +334,12 @@ def _describe_all(*, this_week: bool = False) -> str:
 def _parse_course_remind(parts: list[str], current_group: str) -> tuple[str, bool]:
     """解析「/群配置 [群名或序号] 课程提醒 开启|关闭」，返回 (群号, 是否开启)。"""
     if "课程提醒" not in parts:
-        raise ValueError("用法：/群配置 [群名或序号] 课程提醒 开启|关闭")
+        raise ValueError(_specs.usage_error("群配置", "课程提醒 开启|关闭"))
     index = parts.index("课程提醒")
     target = parts[:index]
     action = parts[index + 1:]
     if len(target) > 1 or len(action) != 1 or action[0] not in ("开启", "关闭"):
-        raise ValueError("用法：/群配置 [群名或序号] 课程提醒 开启|关闭")
+        raise ValueError(_specs.usage_error("群配置", "课程提醒 开启|关闭"))
     if target:
         gid = resolve_group(target[0])
     elif current_group:
@@ -387,6 +389,8 @@ def _looks_like_group_ref(token: str) -> bool:
 
 def handle_command(command: str, args: str, sender: str, current_group: str = "",
                    *, private: bool = False) -> list[dict] | None:
+    # 别名先归一到注册表主名（如 /群提醒 -> /提醒排期），再判断是否本族命令
+    command = _specs.canonical(command)
     if command not in COMMANDS:
         return None
     def reply(text: str, **extra) -> list[dict]:
@@ -400,7 +404,7 @@ def handle_command(command: str, args: str, sender: str, current_group: str = ""
         return reply("⚠️ 该命令仅限本群老师或超级管理员执行" if current_group
                      else "⛔ 私聊管理仅对超级管理员开放，请在已授权群内使用命令")
     if command in ("群配置", "周赛设置", "群老师") and not is_super_admin(sender):
-        return reply("群配置与变更仅超管执行；本群提醒可用 /群提醒、/比赛状态 查看。")
+        return reply("群配置与变更仅超管执行；本群提醒可用 /提醒排期、/推送诊断 查看。")
     try:
         parts = shlex.split(args)
         # 群内始终锁本群；私聊取超管工作区（重启后按库恢复，未选定则回落正式群）。
@@ -425,19 +429,19 @@ def handle_command(command: str, args: str, sender: str, current_group: str = ""
             return reply("跨群信息请在私聊中查询。")
         if command == "群配置":
             if rest:
-                raise ValueError("用法：/群配置 [群名或序号]；私聊可用 /群配置 全部")
+                raise ValueError(_specs.usage_error("群配置", "私聊可用 /群配置 全部"))
             return reply(describe(gid))
-        if command == "群提醒":
+        if command == "提醒排期":
             if len(rest) > 1:
-                raise ValueError("用法：/群提醒 [群名或序号] [页码]")
+                raise ValueError(_specs.usage_error("提醒排期", "私聊可加 群名或序号"))
             try:
                 page = int(rest[0]) if rest else 1
             except ValueError:
-                raise ValueError("用法：/群提醒 [群名或序号] [页码]") from None
+                raise ValueError(_specs.usage_error("提醒排期", "私聊可加 群名或序号")) from None
             return reply(reminder_view.render(gid, page=page))
         if command == "周赛设置":
             if len(rest) != 1 or rest[0] not in ("开启", "关闭"):
-                raise ValueError("用法：/周赛设置 [群名或序号] 开启|关闭")
+                raise ValueError(_specs.usage_error("周赛设置", "私聊可加 群名或序号"))
             db.set_weekly_group_enabled(gid, rest[0] == "开启", operator=sender)
             message = f"{_name(gid)}的周赛已{rest[0]}，其他群设置不变。"
             if not config.WEEKLY_CONTEST_ENABLED:

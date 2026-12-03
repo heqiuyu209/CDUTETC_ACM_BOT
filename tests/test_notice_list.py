@@ -98,10 +98,15 @@ async def test_notice_list_allowed_for_plain_member(memory_db):
 
 
 def test_notice_list_listed_in_help_sections_for_members():
+    """改名后 /帮助 主列表只列主名 /近期安排；旧名 /通知列表 仍可调用但不入主列表。"""
     member_help = commands.build_help("student", "全部")
-    assert "/通知列表" in member_help
+    assert "/近期安排" in member_help
     # 与"学校安排"同节，普通成员用 /帮助 课程 也能看到
-    assert "/通知列表" in commands.build_help("student", "课程")
+    assert "/近期安排" in commands.build_help("student", "课程")
     # level 1 命令不依赖管理身份，且不因此暴露管理命令
     assert "/加群" not in member_help and "/修正" not in member_help
-    assert commands.build_help("student").count("/通知列表") == 0
+    # 默认短帮助只做一句引导（每类命令都不展开），改名后引导的是 /近期安排
+    assert commands.build_help("student").count("/近期安排") == 1
+    # 旧名降为别名：不出现在任何帮助页，但单条详情里会如实提示
+    assert "/通知列表" not in member_help
+    assert "/通知列表" in commands.build_help("student", "通知列表")

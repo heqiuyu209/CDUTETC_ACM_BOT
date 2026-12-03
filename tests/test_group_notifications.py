@@ -309,6 +309,7 @@ async def test_disabled_reminder_job_preserves_retry_budget_until_enabled(bot, m
 
 @pytest.mark.parametrize("enabled", [False, True])
 def test_reminder_status_shows_active_message_configuration(memory_db, monkeypatch, enabled):
+    monkeypatch.setattr(config, "ALLOWED_GROUPS", {"g1"})
     monkeypatch.setattr(config, "TEACHER_WHITELIST", {"teacher"})
     monkeypatch.setattr(config, "GROUP_ACTIVE_MESSAGES_ENABLED", enabled, raising=False)
     text = commands.cmd_reminder_status("g1", "teacher", "")[0]["text"]
